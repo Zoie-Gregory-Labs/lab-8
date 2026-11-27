@@ -112,7 +112,16 @@ jobs:
         run: |
           mkdir -p reports
           docker compose ps -a
+          for i in $(seq 1 36); do
+            if docker compose exec -T app test -f /tmp/reports/ManagerSalaries.md; then
+              echo "Manager Salaries report is ready."
+              break
+            fi
+            echo "Waiting for report generation... ($i/36)"
+            sleep 5
+          done
           docker compose logs app
+          docker compose exec -T app test -f /tmp/reports/ManagerSalaries.md
           docker compose cp app:/tmp/reports ./reports
           ls -la reports
           test -f reports/ManagerSalaries.md
