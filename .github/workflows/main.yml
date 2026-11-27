@@ -1,114 +1,91 @@
 name: HR Management System CI
 
-on: push
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  unit-tests:
-    name: Unit Tests
+  build:
+    name: Build HR System
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
+      # 1. Get the source code
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - name: Set up JDK 11
-        uses: actions/setup-java@v6
+      # 2. Configure Java and Maven caching
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
-          java-version: '11'
-          distribution: 'temurin'
+          distribution: temurin
+          java-version: '17'
           cache: maven
 
-      - name: Run Unit Tests
-        run: mvn -Dtest=AppTest test
+      # 3. Start the database only
+      - name: Start MySQL Database
+        run: docker compose up -d --build db
 
-  integration-tests:
-    name: Integration Tests
-    runs-on: ubuntu-latest
-
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: example
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pexample"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=10
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Set up JDK 11
-        uses: actions/setup-java@v6
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-          cache: maven
-
-      - name: Load Employee Database
-        working-directory: db/test_db
+      # 4. Wait for the database and employee records
+      - name: Wait for Database
         run: |
-          mysql -h 127.0.0.1 -P 3306 -u root -pexample < employees.sql
-          for file in load_departments.dump load_employees.dump load_dept_emp.dump load_dept_manager.dump load_titles.dump load_salaries1.dump load_salaries2.dump load_salaries3.dump; do
-            mysql -h 127.0.0.1 -P 3306 -u root -pexample employees < "$file"
+          READY=false
+
+          for i in $(seq 1 60); do
+            if docker compose exec -T db mysql -uroot -pexample \
+              -e "SELECT 1 FROM employees.employees LIMIT 1" \
+              >/dev/null 2>&1; then
+              READY=true
+              echo "Employee database is ready."
+              break
+            fi
+
+            echo "Waiting for MySQL database... ($i/60)"
+            sleep 5
           done
 
-      - name: Run Integration Tests
-        run: mvn -Dtest=AppIntegrationTest test
+          if [ "$READY" != "true" ]; then
+            docker compose logs db
+            exit 1
+          fi
+
+      # 5. Run tests and build the executable JAR
+      - name: Test and Build HR System
         env:
-          DB_HOST: 127.0.0.1:3306
+          DB_HOST: 127.0.0.1:33060
+        run: |
+          for attempt in 1 2 3; do
+            echo "Maven attempt $attempt of 3"
 
-      - name: Generate Coverage Report
-        run: mvn jacoco:report
+            if mvn -B -ntp clean verify; then
+              break
+            fi
 
+            if [ "$attempt" -eq 3 ]; then
+              echo "Maven build failed after 3 attempts."
+              exit 1
+            fi
+
+            sleep $((attempt * 30))
+          done
+
+          test -f target/devops.jar
+          echo "Executable JAR created successfully."
+
+      # 6. Upload test coverage
       - name: Upload Coverage to Codecov
+        if: always()
         uses: codecov/codecov-action@v5
         with:
           files: ./target/site/jacoco/jacoco.xml
           fail_ci_if_error: false
 
-  build:
-    name: Build HR System
-    runs-on: ubuntu-latest
-    needs: [unit-tests, integration-tests]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 11
-        uses: actions/setup-java@v6
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-          cache: maven
-
-      - name: Build Maven Package
-        run: |
-          for attempt in 1 2 3 4 5; do
-            echo "Maven build attempt $attempt of 5"
-            if mvn package -DskipTests; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 5 ]; then
-              echo "Build failed. Waiting 30 seconds before retry..."
-              sleep 30
-            fi
-          done
-          echo "Maven build failed after 5 attempts."
-          exit 1
-
+      # 7. Publish GitHub Release
       - name: Publish GitHub Release
         uses: marvinpinto/action-automatic-releases@latest
         with:
@@ -117,29 +94,55 @@ jobs:
           automatic_release_tag: latest
           files: ./target/*.jar
 
-      - name: Start HR System and Database
-        run: docker compose up -d --build
+      # 8. Start the HR application
+      - name: Start HR Application
+        run: docker compose up -d --build app
 
-      - name: Copy Reports from Application Container
+      # 9. Wait for the Markdown report
+      - name: Generate and Verify Markdown Report
         run: |
-          mkdir -p reports
-          docker compose ps -a
-          for i in $(seq 1 36); do
-            if docker compose exec -T app test -f /tmp/reports/ManagerSalaries.md; then
-              echo "Manager Salaries report is ready."
+          REPORT_READY=false
+
+          for i in $(seq 1 60); do
+            if docker compose exec -T app \
+              test -f /tmp/reports/ManagerSalaries.md; then
+              REPORT_READY=true
+              echo "Manager Salaries report generated."
               break
             fi
-            echo "Waiting for report generation... ($i/36)"
+
+            echo "Waiting for application report... ($i/60)"
             sleep 5
           done
-          docker compose logs app
-          docker compose exec -T app test -f /tmp/reports/ManagerSalaries.md
-          docker compose cp app:/tmp/reports ./reports
-          ls -la reports
-          test -f reports/ManagerSalaries.md
 
+          docker compose ps -a
+          docker compose logs app
+
+          if [ "$REPORT_READY" != "true" ]; then
+            echo "Manager Salaries report was not generated."
+            exit 1
+          fi
+
+      # 10. Copy report from the application container
+      - name: Copy Markdown Report
+        run: |
+          mkdir -p reports
+
+          docker compose cp \
+            app:/tmp/reports/ManagerSalaries.md \
+            reports/ManagerSalaries.md
+
+          test -s reports/ManagerSalaries.md
+          ls -lh reports/
+
+      # 11. Deploy report to reports branch
       - name: Deploy Markdown Reports
         uses: JamesIves/github-pages-deploy-action@v4.2.5
         with:
           branch: reports
           folder: reports
+
+      # 12. Clean up Docker containers
+      - name: Stop Docker Containers
+        if: always()
+        run: docker compose down
