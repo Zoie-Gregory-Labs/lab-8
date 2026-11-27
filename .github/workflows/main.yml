@@ -95,7 +95,19 @@ jobs:
           cache: maven
 
       - name: Build Maven Package
-        run: mvn package -DskipTests
+        run: |
+          for attempt in 1 2 3 4 5; do
+            echo "Maven build attempt $attempt of 5"
+            if mvn package -DskipTests; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "Build failed. Waiting 30 seconds before retry..."
+              sleep 30
+            fi
+          done
+          echo "Maven build failed after 5 attempts."
+          exit 1
 
       - name: Publish GitHub Release
         uses: marvinpinto/action-automatic-releases@latest
